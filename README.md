@@ -37,7 +37,12 @@
 
 ## 缓存
 
-工作流用 `actions/cache@v4` 缓存 `TBuild\ThirdParty` 与 `TBuild\Libraries\win64`（key 按版本区分），失败重跑时可跳过大部分依赖编译。GitHub 单仓库缓存上限 10 GB，若 Release 依赖体积超限导致缓存保存失败，不影响构建本身。
+工作流用 `actions/cache/restore@v4` + `actions/cache/save@v4` 缓存 `TBuild\ThirdParty` 与 `TBuild\Libraries\win64`（key 按版本区分），且保存步骤带 `if: always()`：即使某个依赖阶段失败，已完成阶段也会入缓存，重跑时 `prepare.py` 会按各阶段 `cache_keys` 跳过它们。GitHub 单仓库缓存上限 10 GB，若超限导致某一项保存失败，不影响构建本身（最坏情况是下次从头编译对应部分）。
+
+## 已踩过的坑
+
+- `prepare.py` 没有 `skip-debug` 选项（只有 `skip-release`），因此无法只准备 Release 依赖，必须两套都编译。
+- 托管 runner 镜像里 VS 2026 的 14.44 工具集默认不带 ATL/MFC，`breakpad` 阶段会因缺 `atlbase.h` 失败；工作流已加装 `Microsoft.VisualStudio.Component.VC.14.44.17.14.ATL / .MFC / .x86.x64`。
 
 ## 构建过程（在 GitHub 托管 runner 上完成，不动本机）
 
