@@ -105,12 +105,38 @@ jobs:
             Write-Host "Copied atlmfc to $($entVc.FullName)"
           }
 
-      - name: Set up MSVC (v143 14.44 toolset, SDK 10.0.26100.0)
-        uses: Eden-CI/msvc-dev-cmd@master
-        with:
-          arch: x64
-          sdk: 10.0.26100.0
-          toolset: 14.44
+      - name: Set up MSVC environment (call vcvars64.bat -vcvars_ver=14.44 and export env)
+        shell: pwsh
+        run: |
+          $vcvars = 'C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Build\vcvars64.bat'
+          if (-not (Test-Path $vcvars)) { Write-Host "vcvars64.bat not found at $vcvars"; exit 1 }
+          $bat = Join-Path $env:RUNNER_TEMP 'dump_vcvars.bat'
+          @"
+@echo off
+call "$vcvars" -vcvars_ver=14.44 >nul
+set
+"@ | Set-Content -Path $bat -Encoding ASCII
+          $lines = & cmd.exe /d /c $bat
+          $want = '^(PATH|INCLUDE|LIB|LIBPATH|Platform|PlatformTarget|VCToolsVersion|VCToolsInstallDir|VCINSTALLDIR|VSINSTALLDIR|VisualStudioVersion|DevEnvDir|WindowsSdkDir|WindowsSDKVersion|WindowsSdkBinPath|WindowsSdkVerBinPath|WindowsSDKLibVersion|WindowsSDK_ExecutablePath_x64|UCRTVersion|UniversalCRTSdkDir|ExtensionSdkDir|NETFXSDKDir|FrameworkDir|FrameworkVersion|FrameworkVersion64|EXTERNAL_INCLUDE|CommandPromptType|VSCMD_.*|__VSCMD_.*)='
+          $count = 0
+          foreach ($line in $lines) {
+            if ($line -notmatch $want) { continue }
+            $i = $line.IndexOf('=')
+            $k = $line.Substring(0, $i); $v = $line.Substring($i + 1)
+            if ($k -in @('PATH','INCLUDE','LIB','LIBPATH','EXTERNAL_INCLUDE')) { $v = $v -replace '\\', '\' }
+            Add-Content -Path $env:GITHUB_ENV -Value ($k + '<<' + 'EOF_' + $k)
+            Add-Content -Path $env:GITHUB_ENV -Value $v
+            Add-Content -Path $env:GITHUB_ENV -Value ('EOF_' + $k)
+            $count++
+          }
+          Write-Host "exported $count environment variables to GITHUB_ENV"
+          Add-Content -Path $env:GITHUB_ENV -Value ('VCVARS_CALL=' + $vcvars + ' -vcvars_ver=14.44')
+
+      - name: Verify compiler
+        run: |
+          where cl
+          cl 2>&1 | findstr /C:"Version"
+          echo Platform=%Platform% VCToolsVersion=%VCToolsVersion% WindowsSDKVersion=%WindowsSDKVersion%
 
       - name: NuGet sources
         run: |
