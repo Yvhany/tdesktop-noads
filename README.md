@@ -45,7 +45,7 @@
 2. 下载 `tdesktop-<version>-full.tar.gz`（含子模块）到 `TBuild\tdesktop`；
 3. `git apply` 唯一补丁；
 4. 用 MSVC v143 14.44 工具集 + Windows SDK 10.0.26100 初始化环境；
-5. `prepare\win.bat skip-debug silent`：下载并静态编译 Qt、OpenSSL、FFmpeg、libvpx、WebRTC 等依赖（冷启动约 2–3 小时）；
+5. `prepare\win.bat silent`：下载并静态编译 Qt、OpenSSL、FFmpeg、libvpx、WebRTC 等依赖（`prepare.py` 只提供 `skip-release`，没有 `skip-debug`，故 Debug/Release 两套库都会构建，冷启动约 2–4 小时）；
 6. `configure.bat x64 ...` + `cmake --build ..\out --config Release --target Telegram`；
 7. 打包 `artifact/Telegram-noads-<version>-win64.zip`，上传 artifact 并发布到 Release（tag `noads-<version>`）。
 

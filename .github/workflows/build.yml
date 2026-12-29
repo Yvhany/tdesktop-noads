@@ -96,11 +96,11 @@ jobs:
           path: ${{ github.workspace }}\TBuild\Libraries\win64
           key: win64-release-libs-${{ inputs.version }}
 
-      - name: Prepare libraries (Release configuration only)
+      - name: Prepare libraries (Debug + Release; prepare.py has no skip-debug option)
         env:
           CARGO_INCREMENTAL: "0"
         run: |
-          "%TBUILD%\tdesktop\Telegram\build\prepare\win.bat" skip-debug silent
+          "%TBUILD%\tdesktop\Telegram\build\prepare\win.bat" silent
 
       - name: Configure
         working-directory: ${{ github.workspace }}\TBuild\tdesktop\Telegram
