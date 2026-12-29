@@ -108,8 +108,19 @@ jobs:
       - name: Set up MSVC environment (call vcvars64.bat -vcvars_ver=14.44 and export env)
         shell: pwsh
         run: |
-          $vcvars = 'C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Build\vcvars64.bat'
-          if (-not (Test-Path $vcvars)) { Write-Host "vcvars64.bat not found at $vcvars"; exit 1 }
+          $candidates = @(
+            'C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Auxiliary\Build\vcvars64.bat',
+            'C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat',
+            'C:\Program Files\Microsoft Visual Studio\18\Professional\VC\Auxiliary\Build\vcvars64.bat',
+            'C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Build\vcvars64.bat'
+          )
+          foreach ($c in $candidates) { Write-Host "candidate $c exists=$(Test-Path $c)" }
+          $vcvars = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $vcvars) {
+            $vcvars = Get-ChildItem 'C:\Program Files\Microsoft Visual Studio\18','C:\Program Files (x86)\Microsoft Visual Studio\18' -Recurse -Filter 'vcvars64.bat' -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
+          }
+          if (-not $vcvars) { Write-Host 'vcvars64.bat not found'; exit 1 }
+          Write-Host "using vcvars64: $vcvars"
           $bat = Join-Path $env:RUNNER_TEMP 'dump_vcvars.bat'
           @"
           @echo off
