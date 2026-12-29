@@ -1,0 +1,35 @@
+diff --git a/Telegram/SourceFiles/data/components/sponsored_messages.cpp b/Telegram/SourceFiles/data/components/sponsored_messages.cpp
+index ba1afc9..3fc6f47 100644
+--- a/Telegram/SourceFiles/data/components/sponsored_messages.cpp
++++ b/Telegram/SourceFiles/data/components/sponsored_messages.cpp
+@@ -312,26 +312,15 @@ HistoryItem *SponsoredMessages::injectItem(
+ 	return entryIt->item.get();
+ }
+ 
+-bool SponsoredMessages::canHaveFor(not_null<History*> history) const {
+-	if (history->peer->isChannel()) {
+-		return true;
+-	} else if (const auto user = history->peer->asUser()) {
+-		return user->isBot();
+-	}
++bool SponsoredMessages::canHaveFor(not_null<History*>) const {
+ 	return false;
+ }
+ 
+-bool SponsoredMessages::canHaveFor(not_null<HistoryItem*> item) const {
+-	return item->history()->peer->isBroadcast()
+-		&& item->isRegular();
++bool SponsoredMessages::canHaveFor(not_null<HistoryItem*>) const {
++	return false;
+ }
+ 
+-bool SponsoredMessages::isTopBarFor(not_null<History*> history) const {
+-	if (peerIsUser(history->peer->id)) {
+-		if (const auto user = history->peer->asUser()) {
+-			return user->isBot();
+-		}
+-	}
++bool SponsoredMessages::isTopBarFor(not_null<History*>) const {
+ 	return false;
+ }
+ 
