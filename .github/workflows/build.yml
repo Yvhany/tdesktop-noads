@@ -112,10 +112,10 @@ jobs:
           if (-not (Test-Path $vcvars)) { Write-Host "vcvars64.bat not found at $vcvars"; exit 1 }
           $bat = Join-Path $env:RUNNER_TEMP 'dump_vcvars.bat'
           @"
-@echo off
-call "$vcvars" -vcvars_ver=14.44 >nul
-set
-"@ | Set-Content -Path $bat -Encoding ASCII
+          @echo off
+          call "$vcvars" -vcvars_ver=14.44 >nul
+          set
+          "@ | Set-Content -Path $bat -Encoding ASCII
           $lines = & cmd.exe /d /c $bat
           $want = '^(PATH|INCLUDE|LIB|LIBPATH|Platform|PlatformTarget|VCToolsVersion|VCToolsInstallDir|VCINSTALLDIR|VSINSTALLDIR|VisualStudioVersion|DevEnvDir|WindowsSdkDir|WindowsSDKVersion|WindowsSdkBinPath|WindowsSdkVerBinPath|WindowsSDKLibVersion|WindowsSDK_ExecutablePath_x64|UCRTVersion|UniversalCRTSdkDir|ExtensionSdkDir|NETFXSDKDir|FrameworkDir|FrameworkVersion|FrameworkVersion64|EXTERNAL_INCLUDE|CommandPromptType|VSCMD_.*|__VSCMD_.*)='
           $count = 0
@@ -123,7 +123,6 @@ set
             if ($line -notmatch $want) { continue }
             $i = $line.IndexOf('=')
             $k = $line.Substring(0, $i); $v = $line.Substring($i + 1)
-            if ($k -in @('PATH','INCLUDE','LIB','LIBPATH','EXTERNAL_INCLUDE')) { $v = $v -replace '\\', '\' }
             Add-Content -Path $env:GITHUB_ENV -Value ($k + '<<' + 'EOF_' + $k)
             Add-Content -Path $env:GITHUB_ENV -Value $v
             Add-Content -Path $env:GITHUB_ENV -Value ('EOF_' + $k)
