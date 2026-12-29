@@ -81,10 +81,24 @@ jobs:
             '--add','Microsoft.VisualStudio.Component.VC.14.44.17.14.ATL', `
             '--add','Microsoft.VisualStudio.Component.VC.14.44.17.14.MFC'
           Remove-Item $exe -Force -ErrorAction SilentlyContinue
-          if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) { exit $p.ExitCode }
-          $atl = Get-ChildItem 'C:\Program Files\Microsoft Visual Studio\18\*\VC\Tools\MSVC\14.44*\atlmfc\include\atlbase.h' -ErrorAction SilentlyContinue | Select-Object -First 1
-          if (-not $atl) { Write-Host 'ATL headers still missing after install.'; exit 1 }
-          Write-Host "ATL headers: $($atl.FullName)"
+          Write-Host "installer exit code: $($p.ExitCode)"
+          $roots = @("${env:ProgramFiles}\Microsoft Visual Studio\18", "${env:ProgramFiles(x86)}\Microsoft Visual Studio\18")
+          foreach ($r in $roots) { if (Test-Path $r) { Write-Host "root: $r -> $((Get-ChildItem $r -Directory | Select-Object -ExpandProperty Name) -join ', ')" } }
+          $found = $null
+          foreach ($r in $roots) {
+            if (-not (Test-Path $r)) { continue }
+            $found = Get-ChildItem -Path $r -Recurse -Filter atlbase.h -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match '14\.44' } | Select-Object -First 1
+            if ($found) { break }
+          }
+          if (-not $found) { Write-Host 'ATL headers still missing after install.'; exit 1 }
+          Write-Host "ATL headers at: $($found.FullName)"
+          # Make sure the Enterprise 14.44 toolset also has atlmfc, whichever instance msvc-dev-cmd picks.
+          $srcAtlmfc = Split-Path (Split-Path $found.FullName -Parent) -Parent
+          $entVc = Get-ChildItem 'C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Tools\MSVC' -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '14.44*' } | Select-Object -First 1
+          if ($entVc -and -not (Test-Path (Join-Path $entVc.FullName 'atlmfc\include\atlbase.h'))) {
+            Copy-Item -Recurse -Force $srcAtlmfc (Join-Path $entVc.FullName 'atlmfc')
+            Write-Host "Copied atlmfc to $($entVc.FullName)"
+          }
 
       - name: Set up MSVC (v143 14.44 toolset, SDK 10.0.26100.0)
         uses: Eden-CI/msvc-dev-cmd@master
