@@ -433,7 +433,12 @@ jobs:
       - name: Build Telegram (Release, x64)
         working-directory: ${{ github.workspace }}\TBuild\tdesktop\Telegram
         run: |
-          cmake --build ..\out --config Release --target Telegram --parallel
+          rem Standard runners have 4 vCPU / 16 GB RAM. The default MSBuild /m + cl /MP
+          rem oversubscribes the box (4 cl tasks x 4 compiler threads) and cl.exe fails
+          rem with C1060 "compiler is out of heap space" before MSBuild's CL task dies.
+          rem Cap at 3 concurrent single-threaded cl.exe processes: one translation unit
+          rem per process keeps the compiler heap bounded and peak RAM around 9-10 GB.
+          cmake --build ..\out --config Release --target Telegram -- /m:3 /p:CL_MPCount=1
 
       - name: Package portable build
         shell: pwsh
