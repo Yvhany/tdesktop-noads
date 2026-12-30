@@ -10,6 +10,7 @@ on:
 
 permissions:
   contents: write
+  actions: write
 
 env:
   TBUILD: ${{ github.workspace }}\TBuild
@@ -54,6 +55,25 @@ jobs:
           restore-keys: |
             win64-libs-v3-${{ inputs.version }}-
 
+      # Earlier revisions of the trim step deleted Qt's installed resource objects;
+      # Qt6*Targets.cmake references them from objects-Debug / objects-Release, so a
+      # cache in that state can only be repaired by re-running the Qt stage.
+      - name: Repair Qt stage when its resource objects are missing
+        shell: pwsh
+        run: |
+          $libs = Join-Path $env:TBUILD 'Libraries\win64'
+          $qtDir = Get-ChildItem $libs -Directory -Filter 'Qt-*' -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $qtDir) { Write-Host 'No Qt install present yet, nothing to repair'; exit 0 }
+          $objs = Get-ChildItem (Join-Path $qtDir.FullName 'lib') -Recurse -File -Filter '*.obj' -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($objs) { Write-Host 'Qt resource objects present, keeping cached Qt stage'; exit 0 }
+          $key = Join-Path $libs 'cache_keys\qt_6.12.1'
+          if (Test-Path $key) {
+            Remove-Item $key -Force
+            Write-Host 'Removed qt_6.12.1 cache key: the Qt stage will be rebuilt'
+          } else {
+            Write-Host 'qt_6.12.1 cache key not present: the Qt stage will be built anyway'
+          }
+
       # Capped below the job limit so the cache save always gets a few minutes to run.
       # Stages finished before the cap (everything up to qt_) are stored with their
       # cache keys and are skipped automatically by the next job.
@@ -79,10 +99,36 @@ jobs:
           $root = Join-Path $env:TBUILD 'Libraries\win64'
           if (-not (Test-Path $root)) { Write-Host 'Libraries\win64 not present, nothing to trim'; exit 0 }
           $before = (Get-ChildItem $root -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum
-          Get-ChildItem $root -Recurse -File -Force -Include *.pdb,*.obj,*.ilk,*.iobj,*.ipdb,*.exp -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+          # Qt's installed CMake package files list the resource objects under
+          # Qt-<ver>\lib\objects-Debug and objects-Release as sources of imported
+          # targets (e.g. Qt6::Gui_resources_1), so those *.obj must be kept or the
+          # Configure step fails with "referenced file does not exist".
+          $qtObjects = '\\Qt-[^\\]+\\lib\\objects-[^\\]+\\'
+          Get-ChildItem $root -Recurse -File -Force -Include *.obj -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -notmatch $qtObjects } |
+            Remove-Item -Force -ErrorAction SilentlyContinue
+          Get-ChildItem $root -Recurse -File -Force -Include *.pdb,*.ilk,*.iobj,*.ipdb,*.exp -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
           Get-ChildItem $root -Recurse -Directory -Force -Filter '.git' -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
           $after = (Get-ChildItem $root -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum
           Write-Host ('Libraries\win64: {0:N2} GB -> {1:N2} GB after trimming intermediates' -f ($before / 1GB), ($after / 1GB))
+
+      # Cache keys are immutable, so the previous win64-libs entries have to go before
+      # a new one can be stored under the same key; this also keeps the repository
+      # under its 10 GB cache quota so the small ThirdParty cache is never evicted.
+      - name: Delete previous library cache entries
+        if: always() && steps.cache-libs.outputs.cache-hit != 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $repo = '${{ github.repository }}'
+          $ids = gh api "repos/$repo/actions/caches?per_page=100" --jq '.actions_caches[] | select(.key | startswith("win64-libs-v3-")) | .id'
+          foreach ($id in @($ids)) {
+            if ($id) {
+              gh api -X DELETE "repos/$repo/actions/caches/$id" | Out-Null
+              Write-Host "Deleted stale library cache entry $id"
+            }
+          }
 
       - name: Save prepared libraries cache (part 1)
         if: always() && steps.cache-libs.outputs.cache-hit != 'true'
@@ -144,10 +190,33 @@ jobs:
           $root = Join-Path $env:TBUILD 'Libraries\win64'
           if (-not (Test-Path $root)) { Write-Host 'Libraries\win64 not present, nothing to trim'; exit 0 }
           $before = (Get-ChildItem $root -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum
-          Get-ChildItem $root -Recurse -File -Force -Include *.pdb,*.obj,*.ilk,*.iobj,*.ipdb,*.exp -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+          # Qt's installed CMake package files list the resource objects under
+          # Qt-<ver>\lib\objects-Debug and objects-Release as sources of imported
+          # targets (e.g. Qt6::Gui_resources_1), so those *.obj must be kept or the
+          # Configure step fails with "referenced file does not exist".
+          $qtObjects = '\\Qt-[^\\]+\\lib\\objects-[^\\]+\\'
+          Get-ChildItem $root -Recurse -File -Force -Include *.obj -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -notmatch $qtObjects } |
+            Remove-Item -Force -ErrorAction SilentlyContinue
+          Get-ChildItem $root -Recurse -File -Force -Include *.pdb,*.ilk,*.iobj,*.ipdb,*.exp -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
           Get-ChildItem $root -Recurse -Directory -Force -Filter '.git' -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
           $after = (Get-ChildItem $root -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum
           Write-Host ('Libraries\win64: {0:N2} GB -> {1:N2} GB after trimming intermediates' -f ($before / 1GB), ($after / 1GB))
+
+      - name: Delete previous library cache entries
+        if: always() && steps.cache-libs.outputs.cache-hit != 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $repo = '${{ github.repository }}'
+          $ids = gh api "repos/$repo/actions/caches?per_page=100" --jq '.actions_caches[] | select(.key | startswith("win64-libs-v3-")) | .id'
+          foreach ($id in @($ids)) {
+            if ($id) {
+              gh api -X DELETE "repos/$repo/actions/caches/$id" | Out-Null
+              Write-Host "Deleted stale library cache entry $id"
+            }
+          }
 
       - name: Save prepared libraries cache (part 2)
         if: always() && steps.cache-libs.outputs.cache-hit != 'true'
