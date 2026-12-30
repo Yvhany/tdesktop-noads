@@ -364,7 +364,7 @@ jobs:
     name: Windows x64 Release
     needs: prepare-rest
     runs-on: windows-latest
-    timeout-minutes: 350
+    timeout-minutes: 355
     defaults:
       run:
         shell: cmd
@@ -421,6 +421,18 @@ jobs:
           if ($problems.Count -gt 0) { Write-Host ('##[error]Restored cache is missing Qt object files: ' + ($problems -join '; ') + '; Configure would fail'); exit 1 }
           Write-Host 'Cached Qt resource and plugin objects present'
 
+      - name: Exclude build directories from Defender scanning
+        shell: pwsh
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE -ErrorAction Stop
+            Add-MpPreference -ExclusionProcess 'cl.exe' -ErrorAction SilentlyContinue
+            Add-MpPreference -ExclusionProcess 'link.exe' -ErrorAction SilentlyContinue
+            Write-Host 'Defender exclusions added'
+          } catch {
+            Write-Host "Defender exclusion skipped: $($_.Exception.Message)"
+          }
+
       - name: Configure
         working-directory: ${{ github.workspace }}\TBuild\tdesktop\Telegram
         env:
@@ -433,12 +445,23 @@ jobs:
       - name: Build Telegram (Release, x64)
         working-directory: ${{ github.workspace }}\TBuild\tdesktop\Telegram
         run: |
-          rem Standard runners have 4 vCPU / 16 GB RAM. The default MSBuild /m + cl /MP
-          rem oversubscribes the box (4 cl tasks x 4 compiler threads) and cl.exe fails
-          rem with C1060 "compiler is out of heap space" before MSBuild's CL task dies.
-          rem Cap at 3 concurrent single-threaded cl.exe processes: one translation unit
-          rem per process keeps the compiler heap bounded and peak RAM around 9-10 GB.
-          cmake --build ..\out --config Release --target Telegram -- /m:3 /p:CL_MPCount=1
+          rem Standard runners have 4 vCPU / 16 GB RAM.
+          rem /m:N lets MSBuild run N CL tasks, and each CL task batches many source
+          rem files into one long-lived cl.exe. Those batches grow to 4+ GB of heap
+          rem and eventually die with C1060 "compiler is out of heap space".
+          rem Instead: one MSBuild node, and cl's own /MP3 (ProcessorNumber=3) so that
+          rem every translation unit is compiled by a fresh, short-lived cl.exe and the
+          rem heap is released after each file. Peak is three single-TU compilers.
+          rem If the parallel pass still fails, resume (MSBuild skips finished objects)
+          rem with fewer compiler processes.
+          cmake --build ..\out --config Release --target Telegram -- /m:1 /p:MultiProcessorCompilation=true /p:ProcessorNumber=3
+          if not errorlevel 1 goto build_done
+          echo ::warning::Parallel compile pass failed; resuming with 2 compiler processes
+          cmake --build ..\out --config Release --target Telegram -- /m:1 /p:MultiProcessorCompilation=true /p:ProcessorNumber=2
+          if not errorlevel 1 goto build_done
+          echo ::warning::Resuming with a single compiler process
+          cmake --build ..\out --config Release --target Telegram -- /m:1 /p:MultiProcessorCompilation=true /p:ProcessorNumber=1
+          :build_done
 
       - name: Package portable build
         shell: pwsh
