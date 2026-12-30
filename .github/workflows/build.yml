@@ -23,6 +23,14 @@ env:
 # into three sequential jobs that hand over TBuild\Libraries\win64 through the Actions
 # cache; prepare.py skips every stage whose cache key is already present, so each job
 # simply resumes where the previous one stopped.
+#
+# Cache keys are fixed per part, so a rerun restores the exact same snapshot
+# (cache-hit=true) and the delete/save steps are skipped. That is why the keys carry a
+# schema version (v4): the v3 entries were produced by a trim step that had deleted Qt's
+# installed resource objects, and a fixed key that already exists can never be replaced.
+# The v3 entries are kept only as a one-off seed for prepare-libs, which rebuilds the Qt
+# stage and then stores the repaired tree under v4; the build job never falls back to v3.
+
 jobs:
   prepare-libs:
     name: Prepare libraries (part 1)
@@ -51,34 +59,44 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ github.workspace }}\TBuild\Libraries\win64
-          key: win64-libs-v3-${{ inputs.version }}-part1
+          key: win64-libs-v4-${{ inputs.version }}-part1
           restore-keys: |
+            win64-libs-v4-${{ inputs.version }}-
             win64-libs-v3-${{ inputs.version }}-
 
       # Earlier revisions of the trim step deleted Qt's installed resource objects;
-      # Qt6*Targets.cmake references them from objects-Debug / objects-Release, so a
-      # cache in that state can only be repaired by re-running the Qt stage.
+      # Qt6*Targets.cmake references them from objects-Debug / objects-RelWithDebInfo,
+      # so a cache in that state can only be repaired by re-running the Qt stage.
+      # The cache keys of the Qt stage are removed so prepare.py rebuilds it.
       - name: Repair Qt stage when its resource objects are missing
         shell: pwsh
         run: |
           $libs = Join-Path $env:TBUILD 'Libraries\win64'
           $qtDir = Get-ChildItem $libs -Directory -Filter 'Qt-*' -ErrorAction SilentlyContinue | Select-Object -First 1
           if (-not $qtDir) { Write-Host 'No Qt install present yet, nothing to repair'; exit 0 }
-          $objs = Get-ChildItem (Join-Path $qtDir.FullName 'lib') -Recurse -File -Filter '*.obj' -ErrorAction SilentlyContinue | Select-Object -First 1
-          if ($objs) { Write-Host 'Qt resource objects present, keeping cached Qt stage'; exit 0 }
-          $key = Join-Path $libs 'cache_keys\qt_6.12.1'
-          if (Test-Path $key) {
-            Remove-Item $key -Force
-            Write-Host 'Removed qt_6.12.1 cache key: the Qt stage will be rebuilt'
-          } else {
-            Write-Host 'qt_6.12.1 cache key not present: the Qt stage will be built anyway'
+          $lib = Join-Path $qtDir.FullName 'lib'
+          $debugDir = Get-ChildItem $lib -Directory -Filter 'objects-Debug' -ErrorAction SilentlyContinue | Select-Object -First 1
+          $debugCount = 0
+          if ($debugDir) { $debugCount = @(Get-ChildItem $debugDir.FullName -Recurse -File -Filter '*.obj' -ErrorAction SilentlyContinue).Count }
+          $relDir = Get-ChildItem $lib -Directory -Filter 'objects-RelWithDebInfo' -ErrorAction SilentlyContinue | Select-Object -First 1
+          $relCount = 0
+          if ($relDir) { $relCount = @(Get-ChildItem $relDir.FullName -Recurse -File -Filter '*.obj' -ErrorAction SilentlyContinue).Count }
+          Write-Host "Qt resource objects: objects-Debug=$debugCount, objects-RelWithDebInfo=$relCount"
+          $healthy = ($debugCount -gt 0) -and ((-not $relDir) -or ($relCount -gt 0))
+          if ($healthy) { Write-Host 'Qt resource objects present, keeping cached Qt stage'; exit 0 }
+          $keyDir = Join-Path $libs 'cache_keys'
+          $keys = @(Get-ChildItem $keyDir -File -Filter 'qt_*' -ErrorAction SilentlyContinue)
+          if ($keys.Count -eq 0) { Write-Host 'qt_* cache key not present: the Qt stage will be built anyway'; exit 0 }
+          foreach ($k in $keys) {
+            Remove-Item $k.FullName -Force
+            Write-Host "Removed $($k.Name) cache key: the Qt stage will be rebuilt"
           }
 
-      # Capped below the job limit so the cache save always gets a few minutes to run.
-      # Stages finished before the cap (everything up to qt_) are stored with their
-      # cache keys and are skipped automatically by the next job.
+      # Capped below the job limit so the trim, verify and save steps always get time to
+      # run. Stages finished before the cap keep their cache keys and are skipped by the
+      # next job.
       - name: Prepare libraries (Debug + Release; capped so the cache can be saved)
-        timeout-minutes: 300
+        timeout-minutes: 270
         continue-on-error: true
         env:
           CARGO_INCREMENTAL: "0"
@@ -100,38 +118,71 @@ jobs:
           if (-not (Test-Path $root)) { Write-Host 'Libraries\win64 not present, nothing to trim'; exit 0 }
           $before = (Get-ChildItem $root -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum
           # Qt's installed CMake package files list the resource objects under
-          # Qt-<ver>\lib\objects-Debug and objects-Release as sources of imported
-          # targets (e.g. Qt6::Gui_resources_1), so those *.obj must be kept or the
-          # Configure step fails with "referenced file does not exist".
+          # Qt-<ver>\lib\objects-Debug and objects-RelWithDebInfo as sources of imported
+          # targets (e.g. Qt6::Gui_resources_1), so neither their *.obj nor their *.pdb
+          # may be removed, or Configure fails with "referenced file does not exist".
           $qtObjects = '\\Qt-[^\\]+\\lib\\objects-[^\\]+\\'
-          Get-ChildItem $root -Recurse -File -Force -Include *.obj -ErrorAction SilentlyContinue |
-            Where-Object { $_.FullName -notmatch $qtObjects } |
-            Remove-Item -Force -ErrorAction SilentlyContinue
-          Get-ChildItem $root -Recurse -File -Force -Include *.pdb,*.ilk,*.iobj,*.ipdb,*.exp -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+          $files = @(Get-ChildItem $root -Recurse -File -Force -ErrorAction SilentlyContinue)
+          $dropObj = @($files | Where-Object { $_.Extension -eq '.obj' -and $_.FullName -notmatch $qtObjects })
+          $dropOther = @($files | Where-Object { $_.Extension -in '.pdb', '.ilk', '.iobj', '.ipdb', '.exp' -and $_.FullName -notmatch $qtObjects })
+          $kept = @($files | Where-Object { $_.FullName -match $qtObjects -and $_.Extension -in '.obj', '.pdb' })
+          foreach ($f in $dropObj) { Remove-Item $f.FullName -Force -ErrorAction SilentlyContinue }
+          foreach ($f in $dropOther) { Remove-Item $f.FullName -Force -ErrorAction SilentlyContinue }
           Get-ChildItem $root -Recurse -Directory -Force -Filter '.git' -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
           $after = (Get-ChildItem $root -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum
+          Write-Host ("Trim: removed {0} obj and {1} pdb/ilk/... files, kept {2} Qt object files" -f $dropObj.Count, $dropOther.Count, $kept.Count)
           Write-Host ('Libraries\win64: {0:N2} GB -> {1:N2} GB after trimming intermediates' -f ($before / 1GB), ($after / 1GB))
 
-      # Cache keys are immutable, so the previous win64-libs entries have to go before
-      # a new one can be stored under the same key; this also keeps the repository
-      # under its 10 GB cache quota so the small ThirdParty cache is never evicted.
-      - name: Delete previous library cache entries
-        if: always() && steps.cache-libs.outputs.cache-hit != 'true'
+      # Guards against caching a tree that would fail Configure: the stage is rejected
+      # here, where the cause is obvious, instead of twenty minutes later in the build job.
+      - name: Verify Qt resource objects survived trimming
+        id: verify
+        if: always()
+        shell: pwsh
+        run: |
+          $libs = Join-Path $env:TBUILD 'Libraries\win64'
+          $qtDir = Get-ChildItem $libs -Directory -Filter 'Qt-*' -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $qtDir) { Write-Host 'No Qt install present yet: nothing to verify'; exit 0 }
+          $lib = Join-Path $qtDir.FullName 'lib'
+          $debugDir = Get-ChildItem $lib -Directory -Filter 'objects-Debug' -ErrorAction SilentlyContinue | Select-Object -First 1
+          $debugCount = 0
+          if ($debugDir) { $debugCount = @(Get-ChildItem $debugDir.FullName -Recurse -File -Filter '*.obj' -ErrorAction SilentlyContinue).Count }
+          $relDir = Get-ChildItem $lib -Directory -Filter 'objects-RelWithDebInfo' -ErrorAction SilentlyContinue | Select-Object -First 1
+          $relCount = 0
+          if ($relDir) { $relCount = @(Get-ChildItem $relDir.FullName -Recurse -File -Filter '*.obj' -ErrorAction SilentlyContinue).Count }
+          Write-Host "Qt resource objects after trim: objects-Debug=$debugCount, objects-RelWithDebInfo=$relCount"
+          if ($debugDir) {
+            Get-ChildItem $debugDir.FullName -Recurse -File -Filter '*.obj' -ErrorAction SilentlyContinue | Select-Object -First 3 -ExpandProperty FullName | ForEach-Object { Write-Host "  kept: $_" }
+          }
+          $ok = ($debugCount -gt 0) -and ((-not $relDir) -or ($relCount -gt 0))
+          if (-not $ok) { Write-Host '##[error]Qt resource objects are missing from the library tree; refusing to cache it'; exit 1 }
+          Write-Host 'Qt resource objects verified'
+
+      # Cache keys are immutable. Older v3 entries (built by the broken trim) are removed
+      # so the repository stays under its 10 GB cache quota; stale v4 entries other than
+      # the one being saved are removed too. The small ThirdParty cache is never touched.
+      - name: Delete stale library cache entries
+        if: always() && steps.verify.outcome == 'success' && steps.cache-libs.outputs.cache-hit != 'true'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           $repo = '${{ github.repository }}'
-          $ids = gh api "repos/$repo/actions/caches?per_page=100" --jq '.actions_caches[] | select(.key | startswith("win64-libs-v3-")) | .id'
-          foreach ($id in @($ids)) {
-            if ($id) {
-              gh api -X DELETE "repos/$repo/actions/caches/$id" | Out-Null
-              Write-Host "Deleted stale library cache entry $id"
-            }
+          $keep = '${{ steps.cache-libs.outputs.cache-primary-key }}'
+          Write-Host "Keeping cache key: $keep"
+          $raw = gh api "repos/$repo/actions/caches?per_page=100"
+          if ($LASTEXITCODE -ne 0 -or -not $raw) { Write-Host '##[warning]Could not list Action caches; skipping deletion'; exit 0 }
+          $json = $raw | ConvertFrom-Json
+          foreach ($c in @($json.actions_caches)) {
+            if (-not $c.key) { continue }
+            $stale = $c.key.StartsWith('win64-libs-v3-') -or ($c.key.StartsWith('win64-libs-v4-') -and $c.key -ne $keep)
+            if (-not $stale) { continue }
+            gh api -X DELETE "repos/$repo/actions/caches/$($c.id)" | Out-Null
+            if ($LASTEXITCODE -ne 0) { Write-Host "Warning: could not delete $($c.key) ($($c.id))" } else { Write-Host "Deleted $($c.key) ($($c.id))" }
           }
 
       - name: Save prepared libraries cache (part 1)
-        if: always() && steps.cache-libs.outputs.cache-hit != 'true'
+        if: always() && steps.verify.outcome == 'success' && steps.cache-libs.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: ${{ github.workspace }}\TBuild\Libraries\win64
@@ -165,16 +216,46 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ github.workspace }}\TBuild\Libraries\win64
-          key: win64-libs-v3-${{ inputs.version }}-part2
+          key: win64-libs-v4-${{ inputs.version }}-part2
           restore-keys: |
+            win64-libs-v4-${{ inputs.version }}-
             win64-libs-v3-${{ inputs.version }}-
 
+      # Snapshot of the prepare.py stage keys before this job runs: this job only stores
+      # a new snapshot when its own prepare run actually finished additional stages.
+      # Otherwise part 1 already saved the complete tree and a second 6 GB copy would
+      # only waste cache quota.
+      - name: Record library stage keys before preparing
+        id: keys-before
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:TBUILD 'Libraries\win64\cache_keys'
+          $files = @(Get-ChildItem $dir -File -ErrorAction SilentlyContinue | Sort-Object Name)
+          $sig = ($files | ForEach-Object { $_.Name + ':' + (Get-FileHash $_.FullName -Algorithm SHA1).Hash }) -join '|'
+          $sha = [System.BitConverter]::ToString([System.Security.Cryptography.SHA256]::Create().ComputeHash([System.Text.Encoding]::UTF8.GetBytes($sig))).Replace('-', '').Substring(0, 16)
+          Write-Host "cache_keys before: $($files.Count) entries, signature $sha"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "signature=$sha"
+
       - name: Finish preparing libraries (stages already built are skipped)
-        timeout-minutes: 310
+        timeout-minutes: 280
         env:
           CARGO_INCREMENTAL: "0"
         run: |
           "%TBUILD%\tdesktop\Telegram\build\prepare\win.bat" silent
+
+      - name: Detect whether preparing changed the library stage keys
+        id: changed
+        if: always()
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:TBUILD 'Libraries\win64\cache_keys'
+          $files = @(Get-ChildItem $dir -File -ErrorAction SilentlyContinue | Sort-Object Name)
+          $sig = ($files | ForEach-Object { $_.Name + ':' + (Get-FileHash $_.FullName -Algorithm SHA1).Hash }) -join '|'
+          $sha = [System.BitConverter]::ToString([System.Security.Cryptography.SHA256]::Create().ComputeHash([System.Text.Encoding]::UTF8.GetBytes($sig))).Replace('-', '').Substring(0, 16)
+          $changed = 'true'
+          if ($sha -eq '${{ steps.keys-before.outputs.signature }}') { $changed = 'false' }
+          Write-Host "cache_keys after: $($files.Count) entries, signature $sha, changed=$changed"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "changed=$changed"
 
       - name: Save ThirdParty cache (even after a failed stage, so reruns resume)
         if: always() && steps.cache-third-party.outputs.cache-hit != 'true'
@@ -190,36 +271,62 @@ jobs:
           $root = Join-Path $env:TBUILD 'Libraries\win64'
           if (-not (Test-Path $root)) { Write-Host 'Libraries\win64 not present, nothing to trim'; exit 0 }
           $before = (Get-ChildItem $root -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum
-          # Qt's installed CMake package files list the resource objects under
-          # Qt-<ver>\lib\objects-Debug and objects-Release as sources of imported
-          # targets (e.g. Qt6::Gui_resources_1), so those *.obj must be kept or the
-          # Configure step fails with "referenced file does not exist".
           $qtObjects = '\\Qt-[^\\]+\\lib\\objects-[^\\]+\\'
-          Get-ChildItem $root -Recurse -File -Force -Include *.obj -ErrorAction SilentlyContinue |
-            Where-Object { $_.FullName -notmatch $qtObjects } |
-            Remove-Item -Force -ErrorAction SilentlyContinue
-          Get-ChildItem $root -Recurse -File -Force -Include *.pdb,*.ilk,*.iobj,*.ipdb,*.exp -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+          $files = @(Get-ChildItem $root -Recurse -File -Force -ErrorAction SilentlyContinue)
+          $dropObj = @($files | Where-Object { $_.Extension -eq '.obj' -and $_.FullName -notmatch $qtObjects })
+          $dropOther = @($files | Where-Object { $_.Extension -in '.pdb', '.ilk', '.iobj', '.ipdb', '.exp' -and $_.FullName -notmatch $qtObjects })
+          $kept = @($files | Where-Object { $_.FullName -match $qtObjects -and $_.Extension -in '.obj', '.pdb' })
+          foreach ($f in $dropObj) { Remove-Item $f.FullName -Force -ErrorAction SilentlyContinue }
+          foreach ($f in $dropOther) { Remove-Item $f.FullName -Force -ErrorAction SilentlyContinue }
           Get-ChildItem $root -Recurse -Directory -Force -Filter '.git' -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
           $after = (Get-ChildItem $root -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum
+          Write-Host ("Trim: removed {0} obj and {1} pdb/ilk/... files, kept {2} Qt object files" -f $dropObj.Count, $dropOther.Count, $kept.Count)
           Write-Host ('Libraries\win64: {0:N2} GB -> {1:N2} GB after trimming intermediates' -f ($before / 1GB), ($after / 1GB))
 
-      - name: Delete previous library cache entries
-        if: always() && steps.cache-libs.outputs.cache-hit != 'true'
+      - name: Verify Qt resource objects survived trimming
+        id: verify
+        if: always()
+        shell: pwsh
+        run: |
+          $libs = Join-Path $env:TBUILD 'Libraries\win64'
+          $qtDir = Get-ChildItem $libs -Directory -Filter 'Qt-*' -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $qtDir) { Write-Host 'No Qt install present yet: nothing to verify'; exit 0 }
+          $lib = Join-Path $qtDir.FullName 'lib'
+          $debugDir = Get-ChildItem $lib -Directory -Filter 'objects-Debug' -ErrorAction SilentlyContinue | Select-Object -First 1
+          $debugCount = 0
+          if ($debugDir) { $debugCount = @(Get-ChildItem $debugDir.FullName -Recurse -File -Filter '*.obj' -ErrorAction SilentlyContinue).Count }
+          $relDir = Get-ChildItem $lib -Directory -Filter 'objects-RelWithDebInfo' -ErrorAction SilentlyContinue | Select-Object -First 1
+          $relCount = 0
+          if ($relDir) { $relCount = @(Get-ChildItem $relDir.FullName -Recurse -File -Filter '*.obj' -ErrorAction SilentlyContinue).Count }
+          Write-Host "Qt resource objects after trim: objects-Debug=$debugCount, objects-RelWithDebInfo=$relCount"
+          $ok = ($debugCount -gt 0) -and ((-not $relDir) -or ($relCount -gt 0))
+          if (-not $ok) { Write-Host '##[error]Qt resource objects are missing from the library tree; refusing to cache it'; exit 1 }
+          Write-Host 'Qt resource objects verified'
+
+      # Same gate as in part 1: only save when this job produced new stage keys (or when
+      # the restored snapshot was not a v4 one, e.g. after a failed part 1 save).
+      - name: Delete stale library cache entries
+        if: always() && steps.verify.outcome == 'success' && steps.cache-libs.outputs.cache-hit != 'true' && (steps.changed.outputs.changed == 'true' || !startsWith(steps.cache-libs.outputs.cache-matched-key, 'win64-libs-v4-'))
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           $repo = '${{ github.repository }}'
-          $ids = gh api "repos/$repo/actions/caches?per_page=100" --jq '.actions_caches[] | select(.key | startswith("win64-libs-v3-")) | .id'
-          foreach ($id in @($ids)) {
-            if ($id) {
-              gh api -X DELETE "repos/$repo/actions/caches/$id" | Out-Null
-              Write-Host "Deleted stale library cache entry $id"
-            }
+          $keep = '${{ steps.cache-libs.outputs.cache-primary-key }}'
+          Write-Host "Keeping cache key: $keep"
+          $raw = gh api "repos/$repo/actions/caches?per_page=100"
+          if ($LASTEXITCODE -ne 0 -or -not $raw) { Write-Host '##[warning]Could not list Action caches; skipping deletion'; exit 0 }
+          $json = $raw | ConvertFrom-Json
+          foreach ($c in @($json.actions_caches)) {
+            if (-not $c.key) { continue }
+            $stale = $c.key.StartsWith('win64-libs-v3-') -or ($c.key.StartsWith('win64-libs-v4-') -and $c.key -ne $keep)
+            if (-not $stale) { continue }
+            gh api -X DELETE "repos/$repo/actions/caches/$($c.id)" | Out-Null
+            if ($LASTEXITCODE -ne 0) { Write-Host "Warning: could not delete $($c.key) ($($c.id))" } else { Write-Host "Deleted $($c.key) ($($c.id))" }
           }
 
       - name: Save prepared libraries cache (part 2)
-        if: always() && steps.cache-libs.outputs.cache-hit != 'true'
+        if: always() && steps.verify.outcome == 'success' && steps.cache-libs.outputs.cache-hit != 'true' && (steps.changed.outputs.changed == 'true' || !startsWith(steps.cache-libs.outputs.cache-matched-key, 'win64-libs-v4-'))
         uses: actions/cache/save@v4
         with:
           path: ${{ github.workspace }}\TBuild\Libraries\win64
@@ -248,14 +355,34 @@ jobs:
           path: ${{ github.workspace }}\TBuild\ThirdParty
           key: win64-release-third-party-v2-${{ inputs.version }}
 
+      # Only v4 snapshots are accepted here: a v3 snapshot is known to lack Qt's
+      # installed resource objects and would fail Configure.
       - name: Restore prepared libraries cache
         id: cache-libs
         uses: actions/cache/restore@v4
         with:
           path: ${{ github.workspace }}\TBuild\Libraries\win64
-          key: win64-libs-v3-${{ inputs.version }}-part3
+          key: win64-libs-v4-${{ inputs.version }}-part3
           restore-keys: |
-            win64-libs-v3-${{ inputs.version }}-
+            win64-libs-v4-${{ inputs.version }}-
+
+      - name: Verify cached Qt resource objects
+        shell: pwsh
+        run: |
+          $matched = '${{ steps.cache-libs.outputs.cache-matched-key }}'
+          Write-Host "Restored cache key: $matched"
+          if ($matched -notlike 'win64-libs-v4-*') {
+            Write-Host '##[error]No v4 library snapshot was restored; refusing to configure a v3 tree'; exit 1
+          }
+          $libs = Join-Path $env:TBUILD 'Libraries\win64'
+          $qtDir = Get-ChildItem $libs -Directory -Filter 'Qt-*' -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $qtDir) { Write-Host '##[error]Qt install directory is missing from the restored cache'; exit 1 }
+          $debugDir = Get-ChildItem (Join-Path $qtDir.FullName 'lib') -Directory -Filter 'objects-Debug' -ErrorAction SilentlyContinue | Select-Object -First 1
+          $debugCount = 0
+          if ($debugDir) { $debugCount = @(Get-ChildItem $debugDir.FullName -Recurse -File -Filter '*.obj' -ErrorAction SilentlyContinue).Count }
+          Write-Host "Qt objects-Debug: $debugCount obj file(s)"
+          if ($debugCount -eq 0) { Write-Host '##[error]Qt objects-Debug has no *.obj in the restored cache; Configure would fail'; exit 1 }
+          Write-Host 'Cached Qt resource objects present'
 
       - name: Configure
         working-directory: ${{ github.workspace }}\TBuild\tdesktop\Telegram
