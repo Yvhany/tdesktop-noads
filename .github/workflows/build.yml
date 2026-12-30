@@ -17,141 +17,26 @@ env:
   # Single file differs from upstream: see patches/.
   PATCH_FILE: patches\0001-disable-sponsored-messages.patch
 
+# Preparing the libraries takes about 6 hours and building Telegram another 1.5-2 hours,
+# while a GitHub-hosted job is hard-capped at 6 hours. The pipeline is therefore split
+# into three sequential jobs that hand over TBuild\Libraries\win64 through the Actions
+# cache; prepare.py skips every stage whose cache key is already present, so each job
+# simply resumes where the previous one stopped.
 jobs:
-  build:
-    name: Windows x64 Release
+  prepare-libs:
+    name: Prepare libraries (part 1)
     runs-on: windows-latest
-    timeout-minutes: 355
+    timeout-minutes: 350
     defaults:
       run:
         shell: cmd
 
     steps:
-      - name: Free up disk space on the runner
-        shell: pwsh
-        run: |
-          $before = (Get-PSDrive C).Free / 1GB
-          Get-Service docker -ErrorAction SilentlyContinue | Stop-Service -ErrorAction SilentlyContinue
-          wsl --shutdown 2> $null
-          Remove-Item "C:\Android\android-sdk", "C:\Program Files\dotnet", "C:\Miniconda", "C:\msys64", "$env:USERPROFILE\.cargo", "$env:USERPROFILE\.rustup", "$env:LOCALAPPDATA\Docker", "C:\ProgramData\DockerDesktop", "C:\Program Files\PostgreSQL", "C:\PostgreSQL", "C:\Program Files\MongoDB", "C:\Program Files\MySQL" -Recurse -Force -ErrorAction SilentlyContinue
-          Remove-Item "C:\ghcup", "C:\cabal", "C:\Program Files\LLVM", "C:\vcpkg", "C:\tools\kotlinc", "C:\tools\php", "C:\tools\Apache24", "C:\tools\nginx-*", "C:\selenium", "C:\SeleniumWebDrivers", "C:\Program Files\R", "C:\Program Files (x86)\R", "C:\rtools*", "C:\Program Files\Google\Chrome*", "C:\Program Files (x86)\Google\Chrome*", "C:\Program Files\Mozilla Firefox*", "C:\ProgramData\Package Cache" -Recurse -Force -ErrorAction SilentlyContinue
-          Remove-Item C:\hostedtoolcache\windows\Go*, C:\hostedtoolcache\windows\Ruby*, C:\hostedtoolcache\windows\PyPy*, C:\hostedtoolcache\windows\Java_*, C:\hostedtoolcache\windows\NuGet* -Recurse -Force -ErrorAction SilentlyContinue
-          Write-Host ('{0:N1} GB -> {1:N1} GB free' -f $before, ((Get-PSDrive C).Free / 1GB))
-
       - name: Checkout build recipe
         uses: actions/checkout@v7
 
-      - name: Prepare build directories
-        run: |
-          mkdir "%TBUILD%\Libraries"
-          mkdir "%TBUILD%\ThirdParty"
-          echo LibrariesPath=%TBUILD%\Libraries\win64>>%GITHUB_ENV%
-
-      - name: Download Telegram Desktop source (tag ${{ inputs.version }})
-        shell: pwsh
-        run: |
-          $ver = $env:VERSION.TrimStart('v')
-          $url = "https://github.com/telegramdesktop/tdesktop/releases/download/$($env:VERSION)/tdesktop-$ver-full.tar.gz"
-          $tgz = Join-Path $env:RUNNER_TEMP 'tdesktop-full.tar.gz'
-          Write-Host "Downloading $url"
-          curl.exe -L --fail --retry 3 -o $tgz $url
-          if ($LASTEXITCODE -ne 0) { throw "download failed" }
-          tar.exe -xzf $tgz -C $env:TBUILD
-          if ($LASTEXITCODE -ne 0) { throw "extract failed" }
-          $dir = Get-ChildItem $env:TBUILD -Directory | Where-Object { $_.Name -like 'tdesktop*' } | Select-Object -First 1
-          if (-not $dir) { throw "extracted directory not found" }
-          Rename-Item $dir.FullName (Join-Path $env:TBUILD 'tdesktop')
-          Get-ChildItem (Join-Path $env:TBUILD 'tdesktop') | Select-Object -First 10 Name
-
-      - name: Apply the single patch (disable sponsored messages)
-        run: |
-          cd /d "%TBUILD%\tdesktop"
-          git init -q
-          git apply --check -v "%GITHUB_WORKSPACE%\%PATCH_FILE%"
-          git apply "%GITHUB_WORKSPACE%\%PATCH_FILE%"
-
-      - name: Install ATL/MFC for the pinned 14.44 toolset
-        shell: pwsh
-        run: |
-          $exe = Join-Path $env:RUNNER_TEMP 'vs_buildtools.exe'
-          Invoke-WebRequest -Uri https://aka.ms/vs/18/stable/vs_buildtools.exe -OutFile $exe
-          $p = Start-Process -FilePath $exe -Wait -PassThru -ArgumentList `
-            '--quiet','--wait','--norestart','--nocache', `
-            '--add','Microsoft.VisualStudio.Workload.VCTools', `
-            '--add','Microsoft.VisualStudio.Component.VC.14.44.17.14.x86.x64', `
-            '--add','Microsoft.VisualStudio.Component.VC.14.44.17.14.ATL', `
-            '--add','Microsoft.VisualStudio.Component.VC.14.44.17.14.MFC', `
-            '--add','Microsoft.VisualStudio.Component.Windows11SDK.26100'
-          Remove-Item $exe -Force -ErrorAction SilentlyContinue
-          Write-Host "installer exit code: $($p.ExitCode)"
-          $roots = @("${env:ProgramFiles}\Microsoft Visual Studio\18", "${env:ProgramFiles(x86)}\Microsoft Visual Studio\18")
-          foreach ($r in $roots) { if (Test-Path $r) { Write-Host "root: $r -> $((Get-ChildItem $r -Directory | Select-Object -ExpandProperty Name) -join ', ')" } }
-          $found = $null
-          foreach ($r in $roots) {
-            if (-not (Test-Path $r)) { continue }
-            $found = Get-ChildItem -Path $r -Recurse -Filter atlbase.h -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match '14\.44' } | Select-Object -First 1
-            if ($found) { break }
-          }
-          if (-not $found) { Write-Host 'ATL headers still missing after install.'; exit 1 }
-          Write-Host "ATL headers at: $($found.FullName)"
-          $cl = Get-ChildItem -Path 'C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Tools\MSVC' -Recurse -Filter cl.exe -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match 'Hostx64\\x64' -and $_.FullName -match '14\.44' } | Select-Object -First 1
-          if (-not $cl) { Write-Host 'BuildTools 14.44 cl.exe missing after install.'; exit 1 }
-          Write-Host "BuildTools cl.exe: $($cl.FullName)"
-          # Make sure the Enterprise 14.44 toolset also has atlmfc, whichever instance msvc-dev-cmd picks.
-          $srcAtlmfc = Split-Path (Split-Path $found.FullName -Parent) -Parent
-          $entVc = Get-ChildItem 'C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Tools\MSVC' -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '14.44*' } | Select-Object -First 1
-          if ($entVc -and -not (Test-Path (Join-Path $entVc.FullName 'atlmfc\include\atlbase.h'))) {
-            Copy-Item -Recurse -Force $srcAtlmfc (Join-Path $entVc.FullName 'atlmfc')
-            Write-Host "Copied atlmfc to $($entVc.FullName)"
-          }
-
-      - name: Set up MSVC environment (call vcvars64.bat -vcvars_ver=14.44 and export env)
-        shell: pwsh
-        run: |
-          $candidates = @(
-            'C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Auxiliary\Build\vcvars64.bat',
-            'C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat',
-            'C:\Program Files\Microsoft Visual Studio\18\Professional\VC\Auxiliary\Build\vcvars64.bat',
-            'C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Build\vcvars64.bat'
-          )
-          foreach ($c in $candidates) { Write-Host "candidate $c exists=$(Test-Path $c)" }
-          $vcvars = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
-          if (-not $vcvars) {
-            $vcvars = Get-ChildItem 'C:\Program Files\Microsoft Visual Studio\18','C:\Program Files (x86)\Microsoft Visual Studio\18' -Recurse -Filter 'vcvars64.bat' -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
-          }
-          if (-not $vcvars) { Write-Host 'vcvars64.bat not found'; exit 1 }
-          Write-Host "using vcvars64: $vcvars"
-          $bat = Join-Path $env:RUNNER_TEMP 'dump_vcvars.bat'
-          @"
-          @echo off
-          call "$vcvars" -vcvars_ver=14.44 >nul
-          set
-          "@ | Set-Content -Path $bat -Encoding ASCII
-          $lines = & cmd.exe /d /c $bat
-          $want = '^(PATH|INCLUDE|LIB|LIBPATH|Platform|PlatformTarget|VCToolsVersion|VCToolsInstallDir|VCINSTALLDIR|VSINSTALLDIR|VisualStudioVersion|DevEnvDir|WindowsSdkDir|WindowsSDKVersion|WindowsSdkBinPath|WindowsSdkVerBinPath|WindowsSDKLibVersion|WindowsSDK_ExecutablePath_x64|UCRTVersion|UniversalCRTSdkDir|ExtensionSdkDir|NETFXSDKDir|FrameworkDir|FrameworkVersion|FrameworkVersion64|EXTERNAL_INCLUDE|CommandPromptType|VSCMD_.*|__VSCMD_.*)='
-          $count = 0
-          foreach ($line in $lines) {
-            if ($line -notmatch $want) { continue }
-            $i = $line.IndexOf('=')
-            $k = $line.Substring(0, $i); $v = $line.Substring($i + 1)
-            Add-Content -Path $env:GITHUB_ENV -Value ($k + '<<' + 'EOF_' + $k)
-            Add-Content -Path $env:GITHUB_ENV -Value $v
-            Add-Content -Path $env:GITHUB_ENV -Value ('EOF_' + $k)
-            $count++
-          }
-          Write-Host "exported $count environment variables to GITHUB_ENV"
-          Add-Content -Path $env:GITHUB_ENV -Value ('VCVARS_CALL=' + $vcvars + ' -vcvars_ver=14.44')
-
-      - name: Verify compiler
-        run: |
-          where cl
-          cl 2>&1 | findstr /C:"Version"
-          echo Platform=%Platform% VCToolsVersion=%VCToolsVersion% WindowsSDKVersion=%WindowsSDKVersion%
-
-      - name: NuGet sources
-        run: |
-          nuget sources Disable -Name "Microsoft Visual Studio Offline Packages"
-          nuget sources Add -Source https://api.nuget.org/v3/index.json & exit 0
+      - name: Set up build environment
+        uses: ./.github/actions/setup-env
 
       - name: Restore ThirdParty cache
         id: cache-third-party
@@ -165,9 +50,16 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ github.workspace }}\TBuild\Libraries\win64
-          key: win64-release-libs-v2-${{ inputs.version }}
+          key: win64-libs-v3-${{ inputs.version }}-part1
+          restore-keys: |
+            win64-libs-v3-${{ inputs.version }}-
 
-      - name: Prepare libraries (Debug + Release; prepare.py has no skip-debug option)
+      # Capped below the job limit so the cache save always gets a few minutes to run.
+      # Stages finished before the cap (everything up to qt_) are stored with their
+      # cache keys and are skipped automatically by the next job.
+      - name: Prepare libraries (Debug + Release; capped so the cache can be saved)
+        timeout-minutes: 300
+        continue-on-error: true
         env:
           CARGO_INCREMENTAL: "0"
         run: |
@@ -180,12 +72,121 @@ jobs:
           path: ${{ github.workspace }}\TBuild\ThirdParty
           key: ${{ steps.cache-third-party.outputs.cache-primary-key }}
 
-      - name: Save prepared libraries cache (even after a failed stage, so reruns resume)
+      - name: Trim build intermediates before caching
+        if: always()
+        shell: pwsh
+        run: |
+          $root = Join-Path $env:TBUILD 'Libraries\win64'
+          if (-not (Test-Path $root)) { Write-Host 'Libraries\win64 not present, nothing to trim'; exit 0 }
+          $before = (Get-ChildItem $root -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum
+          Get-ChildItem $root -Recurse -File -Force -Include *.pdb,*.obj,*.ilk,*.iobj,*.ipdb,*.exp -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+          Get-ChildItem $root -Recurse -Directory -Force -Filter '.git' -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+          $after = (Get-ChildItem $root -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum
+          Write-Host ('Libraries\win64: {0:N2} GB -> {1:N2} GB after trimming intermediates' -f ($before / 1GB), ($after / 1GB))
+
+      - name: Save prepared libraries cache (part 1)
         if: always() && steps.cache-libs.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: ${{ github.workspace }}\TBuild\Libraries\win64
           key: ${{ steps.cache-libs.outputs.cache-primary-key }}
+
+  prepare-rest:
+    name: Prepare libraries (part 2)
+    needs: prepare-libs
+    runs-on: windows-latest
+    timeout-minutes: 350
+    defaults:
+      run:
+        shell: cmd
+
+    steps:
+      - name: Checkout build recipe
+        uses: actions/checkout@v7
+
+      - name: Set up build environment
+        uses: ./.github/actions/setup-env
+
+      - name: Restore ThirdParty cache
+        id: cache-third-party
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ github.workspace }}\TBuild\ThirdParty
+          key: win64-release-third-party-v2-${{ inputs.version }}
+
+      - name: Restore prepared libraries cache
+        id: cache-libs
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ github.workspace }}\TBuild\Libraries\win64
+          key: win64-libs-v3-${{ inputs.version }}-part2
+          restore-keys: |
+            win64-libs-v3-${{ inputs.version }}-
+
+      - name: Finish preparing libraries (stages already built are skipped)
+        timeout-minutes: 310
+        env:
+          CARGO_INCREMENTAL: "0"
+        run: |
+          "%TBUILD%\tdesktop\Telegram\build\prepare\win.bat" silent
+
+      - name: Save ThirdParty cache (even after a failed stage, so reruns resume)
+        if: always() && steps.cache-third-party.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ github.workspace }}\TBuild\ThirdParty
+          key: ${{ steps.cache-third-party.outputs.cache-primary-key }}
+
+      - name: Trim build intermediates before caching
+        if: always()
+        shell: pwsh
+        run: |
+          $root = Join-Path $env:TBUILD 'Libraries\win64'
+          if (-not (Test-Path $root)) { Write-Host 'Libraries\win64 not present, nothing to trim'; exit 0 }
+          $before = (Get-ChildItem $root -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum
+          Get-ChildItem $root -Recurse -File -Force -Include *.pdb,*.obj,*.ilk,*.iobj,*.ipdb,*.exp -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+          Get-ChildItem $root -Recurse -Directory -Force -Filter '.git' -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+          $after = (Get-ChildItem $root -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum
+          Write-Host ('Libraries\win64: {0:N2} GB -> {1:N2} GB after trimming intermediates' -f ($before / 1GB), ($after / 1GB))
+
+      - name: Save prepared libraries cache (part 2)
+        if: always() && steps.cache-libs.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ github.workspace }}\TBuild\Libraries\win64
+          key: ${{ steps.cache-libs.outputs.cache-primary-key }}
+
+  build:
+    name: Windows x64 Release
+    needs: prepare-rest
+    runs-on: windows-latest
+    timeout-minutes: 350
+    defaults:
+      run:
+        shell: cmd
+
+    steps:
+      - name: Checkout build recipe
+        uses: actions/checkout@v7
+
+      - name: Set up build environment
+        uses: ./.github/actions/setup-env
+
+      - name: Restore ThirdParty cache
+        id: cache-third-party
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ github.workspace }}\TBuild\ThirdParty
+          key: win64-release-third-party-v2-${{ inputs.version }}
+
+      - name: Restore prepared libraries cache
+        id: cache-libs
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ github.workspace }}\TBuild\Libraries\win64
+          key: win64-libs-v3-${{ inputs.version }}-part3
+          restore-keys: |
+            win64-libs-v3-${{ inputs.version }}-
 
       - name: Configure
         working-directory: ${{ github.workspace }}\TBuild\tdesktop\Telegram
