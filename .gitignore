@@ -1,1 +1,5 @@
 _src/
+_logs/
+_dist/
+_auto_state.json
+_run_view.json
